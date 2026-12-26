@@ -4,7 +4,7 @@ import Link from "next/link";
 import { resolveNowAction } from "@/actions/sources";
 import { ActionForm, SubmitButton } from "@/components/form";
 import { Badge, Empty, Wrap } from "@/components/ui";
-import { db } from "@/db";
+import { db, ensureStreamSchema } from "@/db";
 import { channels, events } from "@/db/schema";
 import { requireAdmin } from "@/lib/auth";
 import { formatDateTime } from "@/lib/format";
@@ -23,6 +23,7 @@ type Row = {
 
 export default async function SourcesPage() {
   await requireAdmin();
+  await ensureStreamSchema();
   const [channelRows, eventRows] = await Promise.all([
     db.select().from(channels).where(isNotNull(channels.sourceUrl)).orderBy(asc(channels.name)),
     db.select().from(events).where(isNotNull(events.sourceUrl)).orderBy(asc(events.title)),
