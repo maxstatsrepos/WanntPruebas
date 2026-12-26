@@ -7,29 +7,38 @@ import { channels, events } from "@/db/schema";
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const FETCH_TIMEOUT_MS = 8_000;
-const MANIFEST_TIMEOUT_MS = 6_000;
-const REFRESH_AHEAD_MS = 15 * 60_000;
-const STALE_MS = 45 * 60_000;
-const CHECK_THROTTLE_MS = 60_000;
-const MAX_PER_RUN = 10;
+const MANIFEST_TIMEOUT_MS = 3_000;
 const MAX_IFRAME_HOPS = 3;
+
+/**
+ * Los enlaces obtenidos por web scraping (p. ej. ftlly.com de tvf90.com)
+ * caducan rápidamente (a menudo en 5-10 minutos) aunque el token
+ * contenga un timestamp mayor. Por eso el tiempo máximo de frescura
+ * debe ser corto (2.5 minutos) y el chequeo debe renovarlo antes de vencer.
+ */
+const MAX_TOKEN_TTL_MS = 150_000; // 2.5 minutos
+const STALE_MS = 120_000; // 2 minutos: si pasó este tiempo, se considera vencido
+const REFRESH_AHEAD_MS = 30_000; // 30 segundos antes de expirar
+const CHECK_THROTTLE_MS = 15_000; // Mínimo 15s entre barridos globales
+const MAX_PER_RUN = 10;
 
 export type StreamKind = "channel" | "event";
 
 export type ScrapedStream = {
   url: string;
-  expiresAt: Date | null;
+  expiresAt: Date;
   pageOrigin: string;
   /** Cabeceras que la página de origen pedía usar (referer, cookie…). */
   headers: Record<string, string>;
 };
 
 export type ResolveResult =
-  | { ok: true; url: string; expiresAt: Date | null }
+  | { ok: true; url: string; expiresAt: Date }
   | { ok: false; error: string };
 
 let lastCheckAt = 0;
 let checking: Promise<void> | null = null;
+const inFlightResolves = new Map<string, Promise<ResolveResult>>();
 
 /** Normaliza entradas de URL recortando espacios y agregando https:// si falta el esquema. */
 export function normalizeHttpsInput(raw: unknown): string {
@@ -222,25 +231,39 @@ function extractHeaders(html: string): Record<string, string> {
   return headers;
 }
 
-/** El token suele ser `…-<expiración>-<emisión>` en segundos unix. */
-export function parseTokenExpiry(url: string): Date | null {
+/**
+ * Calcula la expiración del enlace.
+ * Los CDNs rotan tokens en pocos minutos; aunque el token diga 5 horas,
+ * acotamos el vencimiento a un máximo de 2.5 minutos para garantizar
+ * que el sistema intercambie el enlace antes de que la señal caiga.
+ */
+export function parseTokenExpiry(url: string): Date {
+  const maxExpiry = new Date(Date.now() + MAX_TOKEN_TTL_MS);
   const token = /[?&]token=([^&"'\s]+)/i.exec(url)?.[1];
-  if (!token) return null;
+  if (!token) return maxExpiry;
   const parts = token.split("-").filter(Boolean);
   for (const part of parts) {
     if (/^\d{10}$/.test(part)) {
       const date = new Date(Number(part) * 1000);
-      if (date.getTime() > Date.now()) return date;
+      if (date.getTime() > Date.now()) {
+        return date.getTime() < maxExpiry.getTime() ? date : maxExpiry;
+      }
     }
   }
-  return null;
+  return maxExpiry;
 }
 
-async function probeManifestOnce(url: string, referer?: string): Promise<"ok" | "not_found" | "blocked"> {
+/**
+ * Comprueba de forma ultrarrápida (máx 2.5s) si una URL .m3u8 sigue viva.
+ * Si el CDN devolvió 403 o 404, sabemos de inmediato que el token caducó.
+ */
+export async function isStreamAlive(url: string, referer?: string): Promise<boolean> {
+  if (!url) return false;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
   try {
     const response = await fetch(url, {
+      method: "GET",
       signal: controller.signal,
       headers: {
         "User-Agent": USER_AGENT,
@@ -248,22 +271,12 @@ async function probeManifestOnce(url: string, referer?: string): Promise<"ok" | 
         ...(referer ? { Referer: referer } : {}),
       },
     });
-    if (response.status === 404 || response.status === 410) return "not_found";
-    if (!response.ok) return "blocked";
-    const body = await response.text();
-    return body.includes("#EXTM3U") ? "ok" : "blocked";
-  } catch {
-    return "blocked";
-  } finally {
     clearTimeout(timer);
+    return response.status === 200;
+  } catch {
+    clearTimeout(timer);
+    return false;
   }
-}
-
-async function validateManifest(url: string, referer?: string): Promise<"ok" | "not_found" | "blocked"> {
-  if (process.env.STREAM_SCRAPER_VALIDATE === "false") return "ok";
-  const first = await probeManifestOnce(url, referer);
-  if (first === "ok" || !referer) return first;
-  return probeManifestOnce(url);
 }
 
 /**
@@ -332,25 +345,24 @@ async function loadSource(kind: StreamKind, id: string) {
   };
 }
 
-/** Resuelve una fuente y actualiza el destino. Nunca lanza excepciones no controladas. */
+/**
+ * Resuelve una fuente y actualiza la URL en la base de datos.
+ * Deduplica llamadas simultáneas sobre el mismo canal/evento para evitar sobrecargar el origen.
+ */
 export async function resolveSource(kind: StreamKind, id: string): Promise<ResolveResult> {
-  try {
-    const row = await loadSource(kind, id);
-    if (!row?.sourceUrl) return { ok: false, error: "No hay URL de origen configurada." };
-    const table = kind === "channel" ? channels : events;
-    const now = new Date();
+  const cacheKey = `${kind}:${id}`;
+  const running = inFlightResolves.get(cacheKey);
+  if (running) return running;
+
+  const promise = (async (): Promise<ResolveResult> => {
     try {
-      const scraped = await scrapeStream(row.sourceUrl);
-      const check = await validateManifest(
-        scraped.url,
-        scraped.headers.referer ?? `${scraped.pageOrigin}/`,
-      );
-      if (check === "not_found") {
-        throw new Error("El canal de origen devolvió 404 (no disponible ahora mismo).");
-      }
-      // Si el servidor del proveedor bloquea la IP del centro de datos al validar,
-      // igual guardamos el .m3u8 extraído cuando aún no había señal previa para que el navegador reproduzca.
-      if (check === "ok" || !row.streamUrl) {
+      const row = await loadSource(kind, id);
+      if (!row?.sourceUrl) return { ok: false, error: "No hay URL de origen configurada." };
+      const table = kind === "channel" ? channels : events;
+      const now = new Date();
+      try {
+        const scraped = await scrapeStream(row.sourceUrl);
+        // Guardamos de inmediato la señal recién extraída de la fuente.
         await db.update(table).set({
           streamUrl: scraped.url,
           lastResolvedAt: now,
@@ -358,17 +370,21 @@ export async function resolveSource(kind: StreamKind, id: string): Promise<Resol
           resolveError: null,
         }).where(eq(table.id, id));
         return { ok: true, url: scraped.url, expiresAt: scraped.expiresAt };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "No se pudo resolver la fuente.";
+        await db.update(table).set({ resolveError: message }).where(eq(table.id, id)).catch(() => undefined);
+        return { ok: false, error: message };
       }
-      throw new Error("La URL encontrada no respondió como lista de reproducción HLS.");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "No se pudo resolver la fuente.";
-      await db.update(table).set({ resolveError: message }).where(eq(table.id, id)).catch(() => undefined);
+      const message = error instanceof Error ? error.message : "No se pudo acceder a la fuente.";
       return { ok: false, error: message };
     }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "No se pudo acceder a la fuente.";
-    return { ok: false, error: message };
-  }
+  })().finally(() => {
+    inFlightResolves.delete(cacheKey);
+  });
+
+  inFlightResolves.set(cacheKey, promise);
+  return promise;
 }
 
 function isDue(row: {
@@ -378,23 +394,49 @@ function isDue(row: {
 }): boolean {
   const now = Date.now();
   if (!row.streamUrl || !row.lastResolvedAt) return true;
+  // Si falta menos de 30 segundos para expirar:
   if (row.resolvedExpiresAt && row.resolvedExpiresAt.getTime() < now + REFRESH_AHEAD_MS) return true;
+  // Si pasaron más de STALE_MS (2 minutos) desde la última resolución:
   return now - row.lastResolvedAt.getTime() > STALE_MS;
 }
 
-/** Garantiza al instante la señal de un canal o evento concreto si está vacía o vencida. */
-export async function ensureFreshSource(kind: StreamKind, id: string): Promise<void> {
+/**
+ * Garantiza al instante la señal de un canal o evento.
+ * Si el enlace expiró por tiempo O si el servidor CDN devuelve 403/404,
+ * vuelve a raspar inmediatamente la URL de origen para intercambiarla por la vigente.
+ */
+export async function ensureFreshSource(
+  kind: StreamKind,
+  id: string,
+  options: { force?: boolean } = {},
+): Promise<string | null> {
   try {
     const row = await loadSource(kind, id);
-    if (row?.sourceUrl && isDue(row)) {
-      await resolveSource(kind, id);
+    if (!row?.sourceUrl) return row?.streamUrl ?? null;
+
+    let shouldResolve = options.force || isDue(row);
+
+    // Si según el tiempo aún no le tocaba pero tiene un streamUrl,
+    // comprobamos con una petición rápida si sigue respondiendo 200:
+    if (!shouldResolve && row.streamUrl) {
+      const alive = await isStreamAlive(row.streamUrl);
+      if (!alive) {
+        shouldResolve = true;
+      }
     }
+
+    if (shouldResolve) {
+      const res = await resolveSource(kind, id);
+      if (res.ok) return res.url;
+    }
+
+    return row.streamUrl ?? null;
   } catch {
-    // Nunca interrumpir la carga de la página.
+    return null;
   }
 }
 
-/** Vuelve a resolver las fuentes que están cerca de caducar o llevan mucho sin actualizar. */
+/** Vuelve a resolver las fuentes que están cerca de caducar o llevan más de 2 minutos sin actualizar. */
 export async function refreshDueSources(): Promise<void> {
   if (checking) return checking;
   if (Date.now() - lastCheckAt < CHECK_THROTTLE_MS) return;
