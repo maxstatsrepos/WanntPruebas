@@ -1,33 +1,25 @@
-import { and, eq, inArray, isNotNull, lt, or } from "drizzle-orm";
+import { and, eq, isNotNull, or } from "drizzle-orm";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { db } from "@/db";
+import { db, ensureStreamSchema } from "@/db";
 import { channels, events } from "@/db/schema";
-
-/**
- * Resolvedor de fuentes de stream.
- *
- * Las páginas de origen (p. ej. https://tvf90.com/online.php?stream=espn2) no
- * sirven el .m3u8 directamente: incrusta otro reproductor que incrusta el
- * reproductor final con la URL vigente y un token que caduca. Este módulo
- * sigue esa cadena, extrae la URL actual, comprueba que la lista de
- * reproducción responde y guarda el resultado en el canal/evento. Cuando el
- * token está a punto de caducar, se vuelve a resolver automáticamente.
- */
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 8_000;
+const MANIFEST_TIMEOUT_MS = 6_000;
 const REFRESH_AHEAD_MS = 15 * 60_000;
 const STALE_MS = 45 * 60_000;
 const CHECK_THROTTLE_MS = 60_000;
 const MAX_PER_RUN = 10;
+const MAX_IFRAME_HOPS = 3;
 
 export type StreamKind = "channel" | "event";
 
 export type ScrapedStream = {
   url: string;
   expiresAt: Date | null;
+  pageOrigin: string;
   /** Cabeceras que la página de origen pedía usar (referer, cookie…). */
   headers: Record<string, string>;
 };
@@ -38,6 +30,36 @@ export type ResolveResult =
 
 let lastCheckAt = 0;
 let checking: Promise<void> | null = null;
+
+/** Normaliza entradas de URL recortando espacios y agregando https:// si falta el esquema. */
+export function normalizeHttpsInput(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/^\//.test(trimmed) || /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+/** Distingue una lista HLS directa (.m3u8) de una página web de origen (ej. online.php?stream=…). */
+export function isDirectHlsUrl(url: string): boolean {
+  return /\.m3u8(?:$|[?#])/i.test(url) || /\/m3u8(?:$|[/?#])/i.test(url);
+}
+
+/**
+ * Si el administrador pega una página web (como tvf90.com/online.php?stream=espn2)
+ * en el campo de enlace m3u8 o en Cargar la jornada, la trata automáticamente como sourceUrl.
+ */
+export function splitStreamAndSource(
+  rawStreamUrl: string,
+  rawSourceUrl: string,
+): { streamUrl: string; sourceUrl: string } {
+  const streamUrl = rawStreamUrl.trim();
+  const sourceUrl = rawSourceUrl.trim();
+  if (!sourceUrl && streamUrl && !isDirectHlsUrl(streamUrl)) {
+    return { streamUrl: "", sourceUrl: streamUrl };
+  }
+  return { streamUrl, sourceUrl };
+}
 
 function isPrivateIp(ip: string): boolean {
   const family = isIP(ip);
@@ -91,24 +113,24 @@ async function assertPublicHttps(raw: string): Promise<URL> {
     }
   } catch (error) {
     if (error instanceof Error && error.message.includes("no es público")) throw error;
-    throw new Error("No se pudo comprobar el origen.");
+    throw new Error("No se pudo comprobar el dominio de origen.");
   }
   return url;
 }
 
 async function fetchText(url: string, referer?: string): Promise<string> {
-  await assertPublicHttps(url);
+  const target = await assertPublicHttps(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(target.toString(), {
       signal: controller.signal,
       redirect: "follow",
       headers: {
         "User-Agent": USER_AGENT,
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es,es-ES;q=0.9,en;q=0.7",
-        ...(referer ? { Referer: referer } : {}),
+        Referer: referer ?? `${target.origin}/`,
       },
     });
     if (!response.ok) throw new Error(`El origen respondió ${response.status}.`);
@@ -125,24 +147,61 @@ async function fetchText(url: string, referer?: string): Promise<string> {
   }
 }
 
-function absoluteUrl(value: string, base: string): string {
-  return new URL(value.replace(/&amp;/g, "&"), base).toString();
+function safeAbsoluteUrl(value: string, base: string): string | null {
+  try {
+    const clean = value.replace(/&amp;/g, "&").replace(/[),;\]]+$/, "").trim();
+    const resolved = new URL(clean, base);
+    if (resolved.protocol !== "https:" && resolved.protocol !== "http:") return null;
+    if (resolved.protocol === "http:") resolved.protocol = "https:";
+    return resolved.toString();
+  } catch {
+    return null;
+  }
 }
 
-function extractIframeSrc(html: string, base: string): string | null {
-  const match = /<iframe[^>]*\bsrc\s*=\s*["']([^"']+)["']/i.exec(html);
-  if (!match) return null;
-  const src = match[1].trim();
-  return src && !src.startsWith("data:") ? absoluteUrl(src, base) : null;
+function extractIframeUrls(html: string, base: string): string[] {
+  const urls: string[] = [];
+  for (const match of html.matchAll(/<iframe\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
+    const raw = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (!raw || /^(?:about:|data:|javascript:)/i.test(raw)) continue;
+    if (/block\.html|googletagmanager|doubleclick|googlesyndication/i.test(raw)) continue;
+    const abs = safeAbsoluteUrl(raw, base);
+    if (abs && !urls.includes(abs)) urls.push(abs);
+  }
+  return urls;
+}
+
+function decodeEmbeddedScripts(html: string): string {
+  const parts = [html, html.replace(/\\\//g, "/")];
+  for (const match of html.matchAll(/atob\(\s*["']([A-Za-z0-9+/=]{16,})["']\s*\)/g)) {
+    try {
+      parts.push(Buffer.from(match[1], "base64").toString("utf8"));
+    } catch {
+      // Ignorar cadenas que no sean base64 válido.
+    }
+  }
+  for (const match of html.matchAll(/\[(?:\s*["'][^"']{1,4}["']\s*,){8,}\s*["'][^"']{1,4}["']\s*\]\.join\(\s*["']["']\s*\)/g)) {
+    const joined = Array.from(match[0].matchAll(/["']([^"']*)["']/g), (m) => m[1])
+      .slice(0, -1)
+      .join("");
+    if (joined) parts.push(joined.replace(/\\\//g, "/"));
+  }
+  return parts.join("\n");
 }
 
 function extractM3u8(html: string, base: string): string | null {
+  const haystack = decodeEmbeddedScripts(html);
   const found = new Set<string>();
-  for (const match of html.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/gi)) found.add(match[0]);
-  for (const match of html.matchAll(/(?<![:\w/.-])\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/g)) found.add(match[0]);
-  const candidates = [...found].map((raw) => absoluteUrl(raw, base));
+  for (const match of haystack.matchAll(/https?:\/\/[^\s"'<>\\`]+\.m3u8[^\s"'<>\\`]*/gi)) {
+    const abs = safeAbsoluteUrl(match[0], base);
+    if (abs) found.add(abs);
+  }
+  for (const match of haystack.matchAll(/(?<![:\w/.-])\/[^\s"'<>\\`]+\.m3u8[^\s"'<>\\`]*/g)) {
+    const abs = safeAbsoluteUrl(match[0], base);
+    if (abs) found.add(abs);
+  }
+  const candidates = [...found];
   if (candidates.length === 0) return null;
-  // El token es la marca de la señal vigente; se prefiere siempre.
   return candidates.find((url) => /[?&]token=/i.test(url)) ?? candidates[0] ?? null;
 }
 
@@ -177,49 +236,89 @@ export function parseTokenExpiry(url: string): Date | null {
   return null;
 }
 
-async function validateManifest(url: string): Promise<boolean> {
-  if (process.env.STREAM_SCRAPER_VALIDATE === "false") return true;
+async function probeManifestOnce(url: string, referer?: string): Promise<"ok" | "not_found" | "blocked"> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
   try {
     const response = await fetch(url, {
       signal: controller.signal,
-      headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.apple.mpegurl" },
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
+        ...(referer ? { Referer: referer } : {}),
+      },
     });
-    if (!response.ok) return false;
+    if (response.status === 404 || response.status === 410) return "not_found";
+    if (!response.ok) return "blocked";
     const body = await response.text();
-    return body.includes("#EXTM3U");
+    return body.includes("#EXTM3U") ? "ok" : "blocked";
   } catch {
-    return false;
+    return "blocked";
   } finally {
     clearTimeout(timer);
   }
 }
 
+async function validateManifest(url: string, referer?: string): Promise<"ok" | "not_found" | "blocked"> {
+  if (process.env.STREAM_SCRAPER_VALIDATE === "false") return "ok";
+  const first = await probeManifestOnce(url, referer);
+  if (first === "ok" || !referer) return first;
+  return probeManifestOnce(url);
+}
+
 /**
  * Lee la página de origen y devuelve la URL .m3u8 vigente.
- * Sigue la cadena de iframes: online.php → reproductor intermedio → .m3u8.
+ * Sigue cadenas de iframes (ej. online.php → /5.php → .m3u8 con token).
  */
 export async function scrapeStream(sourceUrl: string): Promise<ScrapedStream> {
   const start = await assertPublicHttps(sourceUrl);
-  const first = await fetchText(start.toString());
-  const direct = extractM3u8(first, start.toString());
-  const iframe = extractIframeSrc(first, start.toString());
+  const visited = new Set<string>();
+  const queue: Array<{ url: string; referer?: string; depth: number }> = [
+    { url: start.toString(), depth: 0 },
+  ];
+  let fallback: ScrapedStream | null = null;
 
-  if (iframe && iframe !== start.toString()) {
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (visited.has(current.url)) continue;
+    visited.add(current.url);
+
+    let html: string;
     try {
-      const second = await fetchText(iframe, start.toString());
-      const found = extractM3u8(second, iframe);
-      if (found) return { url: found, expiresAt: parseTokenExpiry(found), headers: extractHeaders(second) };
-    } catch {
-      // Si el segundo salto falla, se intenta con lo que haya en la primera página.
+      html = await fetchText(current.url, current.referer);
+    } catch (error) {
+      if (current.depth === 0) throw error;
+      continue;
+    }
+
+    const pageOrigin = new URL(current.url).origin;
+    const direct = extractM3u8(html, current.url);
+    if (direct) {
+      const candidate: ScrapedStream = {
+        url: direct,
+        expiresAt: parseTokenExpiry(direct),
+        pageOrigin,
+        headers: extractHeaders(html),
+      };
+      if (/[?&]token=/i.test(direct) || current.depth > 0) return candidate;
+      fallback ??= candidate;
+    }
+
+    if (current.depth < MAX_IFRAME_HOPS) {
+      for (const iframeUrl of extractIframeUrls(html, current.url)) {
+        if (!visited.has(iframeUrl)) {
+          queue.push({ url: iframeUrl, referer: current.url, depth: current.depth + 1 });
+        }
+      }
     }
   }
-  if (direct) return { url: direct, expiresAt: parseTokenExpiry(direct), headers: extractHeaders(first) };
+
+  if (fallback) return fallback;
   throw new Error("No se encontró ninguna señal .m3u8 en la página de origen.");
 }
 
 async function loadSource(kind: StreamKind, id: string) {
+  await ensureStreamSchema();
   const table = kind === "channel" ? channels : events;
   const [row] = await db.select().from(table).where(eq(table.id, id));
   if (!row) return null;
@@ -233,39 +332,66 @@ async function loadSource(kind: StreamKind, id: string) {
   };
 }
 
-/** Resuelve una fuente y actualiza el destino. Si falla, conserva la URL anterior. */
+/** Resuelve una fuente y actualiza el destino. Nunca lanza excepciones no controladas. */
 export async function resolveSource(kind: StreamKind, id: string): Promise<ResolveResult> {
-  const row = await loadSource(kind, id);
-  if (!row?.sourceUrl) return { ok: false, error: "No hay URL de origen configurada." };
-  const table = kind === "channel" ? channels : events;
-  const now = new Date();
   try {
-    const scraped = await scrapeStream(row.sourceUrl);
-    if (!(await validateManifest(scraped.url))) {
+    const row = await loadSource(kind, id);
+    if (!row?.sourceUrl) return { ok: false, error: "No hay URL de origen configurada." };
+    const table = kind === "channel" ? channels : events;
+    const now = new Date();
+    try {
+      const scraped = await scrapeStream(row.sourceUrl);
+      const check = await validateManifest(
+        scraped.url,
+        scraped.headers.referer ?? `${scraped.pageOrigin}/`,
+      );
+      if (check === "not_found") {
+        throw new Error("El canal de origen devolvió 404 (no disponible ahora mismo).");
+      }
+      // Si el servidor del proveedor bloquea la IP del centro de datos al validar,
+      // igual guardamos el .m3u8 extraído cuando aún no había señal previa para que el navegador reproduzca.
+      if (check === "ok" || !row.streamUrl) {
+        await db.update(table).set({
+          streamUrl: scraped.url,
+          lastResolvedAt: now,
+          resolvedExpiresAt: scraped.expiresAt,
+          resolveError: null,
+        }).where(eq(table.id, id));
+        return { ok: true, url: scraped.url, expiresAt: scraped.expiresAt };
+      }
       throw new Error("La URL encontrada no respondió como lista de reproducción HLS.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "No se pudo resolver la fuente.";
+      await db.update(table).set({ resolveError: message }).where(eq(table.id, id)).catch(() => undefined);
+      return { ok: false, error: message };
     }
-    await db.update(table).set({
-      streamUrl: scraped.url,
-      lastResolvedAt: now,
-      resolvedExpiresAt: scraped.expiresAt,
-      resolveError: null,
-    }).where(eq(table.id, id));
-    return { ok: true, url: scraped.url, expiresAt: scraped.expiresAt };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "No se pudo resolver la fuente.";
-    await db.update(table).set({ resolveError: message }).where(eq(table.id, id));
+    const message = error instanceof Error ? error.message : "No se pudo acceder a la fuente.";
     return { ok: false, error: message };
   }
 }
 
 function isDue(row: {
+  streamUrl?: string | null;
   lastResolvedAt: Date | null;
   resolvedExpiresAt: Date | null;
 }): boolean {
   const now = Date.now();
-  if (!row.lastResolvedAt) return true;
+  if (!row.streamUrl || !row.lastResolvedAt) return true;
   if (row.resolvedExpiresAt && row.resolvedExpiresAt.getTime() < now + REFRESH_AHEAD_MS) return true;
   return now - row.lastResolvedAt.getTime() > STALE_MS;
+}
+
+/** Garantiza al instante la señal de un canal o evento concreto si está vacía o vencida. */
+export async function ensureFreshSource(kind: StreamKind, id: string): Promise<void> {
+  try {
+    const row = await loadSource(kind, id);
+    if (row?.sourceUrl && isDue(row)) {
+      await resolveSource(kind, id);
+    }
+  } catch {
+    // Nunca interrumpir la carga de la página.
+  }
 }
 
 /** Vuelve a resolver las fuentes que están cerca de caducar o llevan mucho sin actualizar. */
@@ -275,6 +401,7 @@ export async function refreshDueSources(): Promise<void> {
   lastCheckAt = Date.now();
   checking = (async () => {
     try {
+      await ensureStreamSchema();
       const [channelRows, eventRows] = await Promise.all([
         db.select().from(channels).where(and(eq(channels.isActive, true), isNotNull(channels.sourceUrl))),
         db.select().from(events).where(
