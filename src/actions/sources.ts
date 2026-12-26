@@ -19,6 +19,9 @@ export async function resolveNowAction(_: FormState, data: FormData): Promise<Fo
   const { kind, id } = parsed.data;
   const result = await resolveSource(kind as StreamKind, id);
   revalidatePath("/admin/fuentes", "layout");
+  revalidatePath("/admin/canales");
+  revalidatePath("/canales", "layout");
+  revalidatePath("/eventos", "layout");
   if (!result.ok) {
     return { message: `No se pudo actualizar: ${result.error} Se conserva la señal anterior.` };
   }
