@@ -20,24 +20,33 @@ export function StreamField({
       <Field
         label="Enlace m3u8"
         name="streamUrl"
-        type="url"
+        type="text"
         inputMode="url"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
         placeholder="https://…/master.m3u8"
-        required={required && !source.trim()}
         value={url}
-        onChange={(event) => setUrl(event.target.value.trim())}
-        hint={required ? "Pega el enlace HTTPS de una señal HLS y comprueba que se reproduce. Si usas una URL de origen, este campo se rellena solo." : "Tiene que empezar con https://. Si todavía no lo tienes, déjalo vacío y ponlo después."}
+        onChange={(event) => setUrl(event.target.value)}
+        hint={
+          required
+            ? "Pega el enlace HTTPS de una señal HLS y comprueba que se reproduce. Si usas una URL de origen abajo, déjalo vacío y se rellena solo."
+            : "Tiene que empezar con https://. Si todavía no lo tienes, déjalo vacío y ponlo después."
+        }
         className="w-full"
       />
-      <StreamTester url={url} />
+      <StreamTester url={url.trim()} />
       <Field
         label="URL de origen (se actualiza sola)"
         name="sourceUrl"
-        type="url"
+        type="text"
         inputMode="url"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
         placeholder="https://tvf90.com/online.php?stream=espn2"
         value={source}
-        onChange={(event) => setSource(event.target.value.trim())}
+        onChange={(event) => setSource(event.target.value)}
         hint="Página que genera la señal. Al guardar, el sistema extrae el .m3u8 vigente y lo vuelve a buscar antes de que el token caduque. Si la dejas vacía se usa el enlace fijo."
         className="w-full"
       />
