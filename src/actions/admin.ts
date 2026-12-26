@@ -6,11 +6,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { db } from "@/db";
+import { db, ensureStreamSchema } from "@/db";
 import { eventStatusEnum, events, payments, plans, sports, subscriptions, users } from "@/db/schema";
 import { requireAdmin } from "@/lib/auth";
 import { syncEventStatuses } from "@/lib/events";
 import { formError } from "@/lib/form";
+import { normalizeHttpsInput, resolveSource, splitStreamAndSource } from "@/lib/stream-resolver";
 import { fromHavanaInput } from "@/lib/format";
 import { DEFAULT_METHODS, saveSetting } from "@/lib/settings";
 import { approveSubscription, rejectSubscription, revokeSubscription } from "@/lib/subscriptions";
@@ -83,24 +84,32 @@ export async function reviewPaymentAction(_: FormState, data: FormData): Promise
 // ─── Eventos ──────────────────────────────────────────────────────────────
 
 const httpsUrl = z.url({ protocol: /^https$/, error: "Pon un enlace completo que empiece con https://" });
+const optionalHttpsUrl = z.preprocess(
+  normalizeHttpsInput,
+  z.union([z.literal(""), httpsUrl], { error: "Pon un enlace completo que empiece con https://" }),
+);
 
 const eventSchema = z
   .object({
     title: z.string().trim().min(3, "Ponle un título.").max(140, "El título es muy largo."),
-    description: z.string().trim().max(3000, "La descripción es muy larga."),
+    description: z.string().trim().max(3000, "La descripción es muy larga.").optional().default(""),
     sportId: z.uuid("Elige un deporte."),
-    streamUrl: z.union([z.literal(""), httpsUrl], { error: "Pon un enlace completo que empiece con https://" }),
-    thumbnail: z.union([z.literal(""), z.string().regex(/^\/(api\/archivos|images)\/[\w/.-]+$/), httpsUrl], {
-      error: "Pon un enlace https:// o sube una imagen.",
-    }),
+    streamUrl: optionalHttpsUrl.optional().default(""),
+    sourceUrl: optionalHttpsUrl.optional().default(""),
+    thumbnail: z.preprocess(
+      normalizeHttpsInput,
+      z.union([z.literal(""), z.string().regex(/^\/(api\/archivos|images)\/[\w/.-]+$/), httpsUrl], {
+        error: "Pon un enlace https:// o sube una imagen.",
+      }),
+    ).optional().default(""),
     startTime: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, "Elige la fecha y la hora."),
-    endTime: z.union([z.literal(""), z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/)], { error: "Revisa la fecha y la hora." }),
+    endTime: z.union([z.literal(""), z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/)], { error: "Revisa la fecha y la hora." }).optional().default(""),
     status: z.enum(eventStatusEnum.enumValues),
     isPremium: z.literal("on").optional(),
   })
-  .refine((event) => event.status !== "live" || event.streamUrl !== "", {
+  .refine((event) => event.status !== "live" || event.streamUrl !== "" || event.sourceUrl !== "", {
     path: ["streamUrl"],
-    message: "Para ponerlo en vivo hace falta el enlace del stream.",
+    message: "Para ponerlo en vivo hace falta el enlace del stream o una URL de origen.",
   });
 
 export async function saveEventAction(_: FormState, data: FormData): Promise<FormState> {
@@ -119,29 +128,50 @@ export async function saveEventAction(_: FormState, data: FormData): Promise<For
   if (endTime && input.status === "live" && endTime <= new Date()) {
     return { message: "Revisa los campos marcados.", errors: { endTime: "Esa hora ya pasó. Cámbiala o déjala vacía." } };
   }
+  const { streamUrl, sourceUrl } = splitStreamAndSource(input.streamUrl, input.sourceUrl);
   const values = {
     ...input,
     endTime,
-    streamUrl: input.streamUrl || null,
+    streamUrl: streamUrl || null,
+    sourceUrl: sourceUrl || null,
     thumbnail: input.thumbnail || null,
     startTime,
     isPremium: input.isPremium === "on",
   };
   const id = data.get("id");
-  if (id) {
-    const parsedId = idSchema.safeParse(id);
-    if (!parsedId.success) return STALE;
-    const updated = await db
-      .update(events)
-      .set(values)
-      .where(eq(events.id, parsedId.data))
-      .returning({ id: events.id });
-    if (updated.length === 0) return STALE;
-  } else {
-    await db.insert(events).values(values);
+  try {
+    await ensureStreamSchema();
+    let eventId: string | null = null;
+    if (id) {
+      const parsedId = idSchema.safeParse(id);
+      if (!parsedId.success) return STALE;
+      const [existing] = await db.select().from(events).where(eq(events.id, parsedId.data));
+      if (!existing) return STALE;
+      const sourceChanged = (existing.sourceUrl ?? "") !== sourceUrl;
+      await db
+        .update(events)
+        .set({
+          ...values,
+          streamUrl: streamUrl || (sourceUrl && !sourceChanged ? existing.streamUrl : null),
+          ...(sourceUrl
+            ? sourceChanged
+              ? { lastResolvedAt: null, resolvedExpiresAt: null, resolveError: null }
+              : {}
+            : { lastResolvedAt: null, resolvedExpiresAt: null, resolveError: null }),
+        })
+        .where(eq(events.id, parsedId.data));
+      eventId = existing.id;
+    } else {
+      const [created] = await db.insert(events).values(values).returning({ id: events.id });
+      eventId = created.id;
+    }
+    if (sourceUrl && eventId) await resolveSource("event", eventId);
+    await syncEventStatuses(true);
+    refresh();
+  } catch (error) {
+    console.error("Error al guardar el evento:", error);
+    return { message: "No se pudo guardar el evento. Inténtalo de nuevo." };
   }
-  await syncEventStatuses(true);
-  refresh();
   redirect("/admin/eventos");
 }
 
@@ -152,10 +182,11 @@ export async function setEventStatusAction(_: FormState, data: FormData): Promis
     .safeParse(Object.fromEntries(data));
   if (!parsed.success) return STALE;
   const { id, status } = parsed.data;
-  const [event] = await db.select({ streamUrl: events.streamUrl, endTime: events.endTime }).from(events).where(eq(events.id, id));
+  await ensureStreamSchema();
+  const [event] = await db.select({ streamUrl: events.streamUrl, sourceUrl: events.sourceUrl, endTime: events.endTime }).from(events).where(eq(events.id, id));
   if (!event) return STALE;
-  if (status === "live" && !event.streamUrl) {
-    return { message: "Primero edita el evento y ponle el enlace del stream." };
+  if (status === "live" && !event.streamUrl && !event.sourceUrl) {
+    return { message: "Primero edita el evento y ponle el enlace del stream o una URL de origen." };
   }
   // Si se reabre un evento cuya hora de fin ya pasó, se quita para que no se cierre solo otra vez.
   const reopened = status === "live" && event.endTime !== null && event.endTime <= new Date();
@@ -170,14 +201,21 @@ export async function setEventStatusAction(_: FormState, data: FormData): Promis
 /** Cambia solo el enlace: para cuando se cae una señal en medio del juego. */
 export async function setStreamAction(_: FormState, data: FormData): Promise<FormState> {
   await requireAdmin();
-  const parsed = z.object({ id: idSchema, streamUrl: httpsUrl }).safeParse(Object.fromEntries(data));
+  const parsed = z.object({ id: idSchema, streamUrl: z.preprocess(normalizeHttpsInput, httpsUrl) }).safeParse(Object.fromEntries(data));
   if (!parsed.success) return formError(parsed.error);
+  await ensureStreamSchema();
+  const { streamUrl, sourceUrl } = splitStreamAndSource(parsed.data.streamUrl, "");
   const updated = await db
     .update(events)
-    .set({ streamUrl: parsed.data.streamUrl })
+    .set(
+      sourceUrl
+        ? { sourceUrl, lastResolvedAt: null, resolvedExpiresAt: null, resolveError: null }
+        : { streamUrl, sourceUrl: null, lastResolvedAt: null, resolvedExpiresAt: null, resolveError: null },
+    )
     .where(eq(events.id, parsed.data.id))
     .returning({ id: events.id });
   if (updated.length === 0) return STALE;
+  if (sourceUrl) await resolveSource("event", parsed.data.id);
   await syncEventStatuses(true);
   refresh();
   return { ok: true, message: "Enlace cambiado. A quien esté viendo le llega en menos de un minuto; tiene que tocar “Ver transmisión” otra vez." };
@@ -189,7 +227,7 @@ const lineupSchema = z
       title: z.string().trim().min(3, "ponle un título").max(140, "el título es muy largo"),
       sportId: z.uuid("elige un deporte"),
       time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "ponle la hora"),
-      streamUrl: z.union([z.literal(""), httpsUrl], { error: "el enlace tiene que empezar con https://" }),
+      streamUrl: optionalHttpsUrl,
       isPremium: z.boolean(),
     }),
   )
@@ -215,19 +253,33 @@ export async function saveLineupAction(_: FormState, data: FormData): Promise<Fo
       ? { message: `Evento ${issue.path[0] + 1}: ${issue.message}.` }
       : { message: "Puedes publicar entre 1 y 100 eventos a la vez." };
   }
-  await db.insert(events).values(
-    parsed.data.map(({ time, streamUrl, ...event }) => {
-      const startTime = fromHavanaInput(`${date.data}T${time}`);
-      return {
-        ...event,
-        streamUrl: streamUrl || null,
-        startTime,
-        endTime: hours > 0 ? new Date(startTime.getTime() + hours * 3_600_000) : null,
-      };
-    }),
-  );
-  await syncEventStatuses(true);
-  refresh();
+  try {
+    await ensureStreamSchema();
+    const inserted = await db
+      .insert(events)
+      .values(
+        parsed.data.map(({ time, streamUrl: rawUrl, ...event }) => {
+          const startTime = fromHavanaInput(`${date.data}T${time}`);
+          const { streamUrl, sourceUrl } = splitStreamAndSource(rawUrl, "");
+          return {
+            ...event,
+            streamUrl: streamUrl || null,
+            sourceUrl: sourceUrl || null,
+            startTime,
+            endTime: hours > 0 ? new Date(startTime.getTime() + hours * 3_600_000) : null,
+          };
+        }),
+      )
+      .returning({ id: events.id, sourceUrl: events.sourceUrl });
+    for (const row of inserted) {
+      if (row.sourceUrl) await resolveSource("event", row.id);
+    }
+    await syncEventStatuses(true);
+    refresh();
+  } catch (error) {
+    console.error("Error al publicar la jornada:", error);
+    return { message: "No se pudo publicar la jornada. Inténtalo de nuevo." };
+  }
   redirect("/admin/eventos");
 }
 
