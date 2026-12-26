@@ -12,19 +12,18 @@ import { VideoPlayer } from "@/components/video-player";
 import { requireUser } from "@/lib/auth";
 import { getChannel, listChannels } from "@/lib/channels";
 import { isDataSaver } from "@/lib/data-saver";
-import { refreshDueSources } from "@/lib/stream-resolver";
+import { ensureFreshSource, refreshDueSources } from "@/lib/stream-resolver";
 
 export const metadata: Metadata = { title: "Ver canal", robots: { index: false } };
 
 export default async function ChannelPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const user = await requireUser(`/canales/${id}`);
-  void refreshDueSources();
+  await Promise.all([ensureFreshSource("channel", id), refreshDueSources()]);
   const [channel, guide, dataSaver] = await Promise.all([getChannel(id), listChannels(), isDataSaver()]);
   if (!channel) notFound();
   const other = guide.filter((item) => item.id !== id);
   const locked = channel.isPremium && !user.canWatchPremium;
-  const hasSignal = Boolean(channel.streamUrl || channel.sourceUrl);
   return (
     <Wrap className="max-w-6xl!">
       <Link href="/canales" className="mb-5 inline-flex items-center gap-2 text-sm font-semibold text-polvo hover:text-white"><ArrowLeft size={16} aria-hidden /> Todos los canales</Link>
@@ -39,20 +38,13 @@ export default async function ChannelPage({ params }: { params: Promise<{ id: st
           <p className="max-w-prose">Este canal está incluido en todos los planes Premium.</p>
           <ButtonLink href="/suscripcion">Ver los planes</ButtonLink>
         </div>
-      ) : hasSignal ? (
-        <VideoPlayer
-          key={channel.id}
-          title={channel.name}
-          dataSaver={dataSaver}
-          ended={false}
-          src={channel.streamUrl ?? ""}
-          refreshUrl={`/api/fuentes/canal/${channel.id}`}
-          poster={dataSaver ? null : thumbSource(channel.thumbnail, channel.sportSlug)}
-        />
+      ) : channel.streamUrl ? (
+        <VideoPlayer key={channel.streamUrl} title={channel.name} dataSaver={dataSaver} ended={false} src={channel.streamUrl}
+          poster={dataSaver ? null : thumbSource(channel.thumbnail, channel.sportSlug)} />
       ) : (
         <div className="flex min-h-64 flex-col items-center justify-center gap-3 rounded-2xl bg-ranura px-6 py-10 text-center sm:aspect-video">
-          <h2 className="text-2xl">Señal no disponible</h2>
-          <p className="max-w-prose text-polvo">Este canal todavía no tiene una señal configurada.</p>
+          <h2 className="text-2xl">Actualizando la señal…</h2>
+          <p className="max-w-prose text-polvo">Estamos obteniendo el enlace vigente de la fuente. Recarga la página en unos segundos.</p>
         </div>
       )}
       <div className="mt-6 flex flex-wrap items-start justify-between gap-5">
