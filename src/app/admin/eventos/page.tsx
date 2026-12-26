@@ -51,7 +51,14 @@ export default async function AdminEventsPage() {
               <div className="flex flex-wrap items-start gap-2">
                 {event.status !== "live" && <SetStatus id={event.id} status="live" label="Poner en vivo" />}
                 {event.status === "live" && <SetStatus id={event.id} status="ended" label="Finalizar" />}
-                {event.streamUrl && <StreamTester url={event.streamUrl} />}
+                {(event.streamUrl || event.sourceUrl) && (
+                  <StreamTester
+                    url={event.streamUrl ?? ""}
+                    sourceUrl={event.sourceUrl ?? undefined}
+                    kind="event"
+                    streamId={event.id}
+                  />
+                )}
                 <ConfirmAction action={setStreamAction} trigger={event.streamUrl || event.sourceUrl ? "Cambiar enlace" : "Poner enlace"} title="Enlace de la señal" confirm="Guardar enlace">
                   <input type="hidden" name="id" value={event.id} />
                   <Field label="Enlace m3u8 o URL de origen" name="streamUrl" type="text" inputMode="url" placeholder="https://…/master.m3u8" required />
