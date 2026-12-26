@@ -24,28 +24,32 @@ export default async function AdminChannelsPage() {
       </header>
       {rows.length ? (
         <ul className="flex flex-col gap-3">
-          {rows.map(({ channel, sportName }) => (
-            <li key={channel.id} className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-raya bg-tablero p-5">
-              <div className="min-w-0">
-                <div className="mb-2 flex flex-wrap gap-2">
-                  <Badge tone={channel.isActive ? "ok" : "muted"}>{channel.isActive ? "Publicado" : "Oculto"}</Badge>
-                  {channel.isPremium && <Badge tone="gold">Premium</Badge>}
+          {rows.map(({ channel, sportName }) => {
+            const streamUrl: string = channel.streamUrl ?? "";
+
+            return (
+              <li key={channel.id} className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-raya bg-tablero p-5">
+                <div className="min-w-0">
+                  <div className="mb-2 flex flex-wrap gap-2">
+                    <Badge tone={channel.isActive ? "ok" : "muted"}>{channel.isActive ? "Publicado" : "Oculto"}</Badge>
+                    {channel.isPremium && <Badge tone="gold">Premium</Badge>}
+                  </div>
+                  <h2 className="text-[1.12rem]">
+                    {channel.isActive ? <Link href={`/canales/${channel.id}`} className="hover:text-numero">{channel.name}</Link> : channel.name}
+                  </h2>
+                  <p className="mt-1 text-sm text-polvo">{sportName}</p>
                 </div>
-                <h2 className="text-[1.12rem]">
-                  {channel.isActive ? <Link href={`/canales/${channel.id}`} className="hover:text-numero">{channel.name}</Link> : channel.name}
-                </h2>
-                <p className="mt-1 text-sm text-polvo">{sportName}</p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <StreamTester url={channel.streamUrl} />
-                <ButtonLink variant="secondary" href={`/admin/canales/${channel.id}`} small>Editar</ButtonLink>
-                <ConfirmAction action={removeChannelAction} trigger="Eliminar" title="¿Eliminar el canal?" confirm="Sí, eliminarlo" variant="danger">
-                  <input type="hidden" name="id" value={channel.id} />
-                  <p>Se eliminará “{channel.name}”. Si solo quieres ocultarlo, edita el canal y desmarca «Publicado».</p>
-                </ConfirmAction>
-              </div>
-            </li>
-          ))}
+                <div className="flex flex-wrap gap-2">
+                  <StreamTester url={streamUrl} />
+                  <ButtonLink variant="secondary" href={`/admin/canales/${channel.id}`} small>Editar</ButtonLink>
+                  <ConfirmAction action={removeChannelAction} trigger="Eliminar" title="¿Eliminar el canal?" confirm="Sí, eliminarlo" variant="danger">
+                    <input type="hidden" name="id" value={channel.id} />
+                    <p>Se eliminará “{channel.name}”. Si solo quieres ocultarlo, edita el canal y desmarca «Publicado».</p>
+                  </ConfirmAction>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       ) : <Empty>Todavía no tienes canales. Crea uno con el enlace m3u8 de tu proveedor.</Empty>}
     </Wrap>
