@@ -13,14 +13,19 @@ import { db } from "@/db";
 import { favorites } from "@/db/schema";
 import { getCurrentUser, requireUser } from "@/lib/auth";
 import { isDataSaver } from "@/lib/data-saver";
-import { getEvent, listEvents, syncEventStatuses } from "@/lib/events";
+import { getEvent, isUuid, listEvents, syncEventStatuses } from "@/lib/events";
+import { ensureFreshSource, refreshDueSources } from "@/lib/stream-resolver";
 import { formatDay, formatTime } from "@/lib/format";
 import { EVENT_STATUS } from "@/lib/labels";
 
 type Props = { params: Promise<{ id: string }> };
 
 const loadEvent = cache(async (id: string) => {
-  await syncEventStatuses();
+  await Promise.all([
+    syncEventStatuses(),
+    isUuid(id) ? ensureFreshSource("event", id) : Promise.resolve(),
+    refreshDueSources(),
+  ]);
   return getEvent(id);
 });
 
