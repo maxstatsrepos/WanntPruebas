@@ -35,7 +35,7 @@ export function StreamField({
         }
         className="w-full"
       />
-      <StreamTester url={url.trim()} />
+      <StreamTester url={url.trim()} sourceUrl={source.trim() || undefined} />
       <Field
         label="URL de origen (se actualiza sola)"
         name="sourceUrl"
