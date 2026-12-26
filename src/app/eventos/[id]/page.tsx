@@ -13,19 +13,14 @@ import { db } from "@/db";
 import { favorites } from "@/db/schema";
 import { getCurrentUser, requireUser } from "@/lib/auth";
 import { isDataSaver } from "@/lib/data-saver";
-import { getEvent, isUuid, listEvents, syncEventStatuses } from "@/lib/events";
-import { ensureFreshSource, refreshDueSources } from "@/lib/stream-resolver";
+import { getEvent, listEvents, syncEventStatuses } from "@/lib/events";
 import { formatDay, formatTime } from "@/lib/format";
 import { EVENT_STATUS } from "@/lib/labels";
 
 type Props = { params: Promise<{ id: string }> };
 
 const loadEvent = cache(async (id: string) => {
-  await Promise.all([
-    syncEventStatuses(),
-    isUuid(id) ? ensureFreshSource("event", id) : Promise.resolve(),
-    refreshDueSources(),
-  ]);
+  await syncEventStatuses();
   return getEvent(id);
 });
 
@@ -81,7 +76,7 @@ export default async function EventPage({ params }: Props) {
         <p className="max-w-sm">Deja esta página abierta. Cuando arranque la señal, aparece aquí sola.</p>
       </Overlay>
     );
-  } else if (!event.streamUrl) {
+  } else if (!event.streamUrl && !event.sourceUrl) {
     screen = (
       <Overlay thumb={thumb}>
         <h2 className="text-2xl sm:text-3xl">{event.status === "ended" ? "Este evento ya terminó" : "Aún no hay señal"}</h2>
@@ -89,11 +84,14 @@ export default async function EventPage({ params }: Props) {
       </Overlay>
     );
   } else {
+    const playbackUrl = event.sourceUrl ? `/api/hls/event/${event.id}/index.m3u8` : event.streamUrl!;
     screen = (
       <VideoPlayer
-        key={event.streamUrl}
+        key={event.id}
+        kind="event"
+        streamId={event.id}
         eventId={event.id}
-        src={event.streamUrl}
+        src={playbackUrl}
         poster={dataSaver ? null : thumbSource(event.thumbnail, event.sportSlug)}
         title={event.title}
         dataSaver={dataSaver}
