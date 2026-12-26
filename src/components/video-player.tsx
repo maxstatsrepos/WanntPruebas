@@ -9,7 +9,7 @@ import { Button } from "@/components/ui";
 type Level = { index: number; label: string };
 type Status = "idle" | "loading" | "ready" | "error";
 
-const MAX_NETWORK_RETRIES = 5;
+const MAX_NETWORK_RETRIES = 4;
 
 function levelLabel(height: number, bitrate: number) {
   const mbPerHour = Math.round((bitrate * 3600) / 8 / 1_000_000 / 10) * 10;
@@ -18,11 +18,15 @@ function levelLabel(height: number, bitrate: number) {
 }
 
 /**
- * Reproductor HLS. No baja nada (ni la librería) hasta que la persona toca "Ver",
- * empieza por la calidad más baja y sube sola si la conexión da.
+ * Reproductor HLS con proxy y renovación automática de enlaces dinámicos.
+ * Cuando la señal proviene de una página de origen (/api/hls/...), solicita
+ * el enlace en vivo al pulsar reproducir y el servidor mantiene la señal
+ * actualizada e intercambiada sin cortar la reproducción.
  */
 export function VideoPlayer({
   eventId,
+  kind,
+  streamId,
   src,
   poster,
   title,
@@ -30,6 +34,8 @@ export function VideoPlayer({
   ended,
 }: {
   eventId?: string;
+  kind?: "channel" | "event";
+  streamId?: string;
   src: string;
   poster: string | null;
   title: string;
@@ -40,10 +46,16 @@ export function VideoPlayer({
   const player = useRef<Hls | null>(null);
   const retryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mounted = useRef(true);
+  const isFetchingFresh = useRef(false);
+  const lastFetchTime = useRef(0);
+
+  const [overrideSrc, setOverrideSrc] = useState<string | null>(null);
   const [status, setStatus] = useState<Status>("idle");
   const [levels, setLevels] = useState<Level[]>([]);
   const [quality, setQuality] = useState(-1);
   const [reconnecting, setReconnecting] = useState(false);
+
+  const activeSrc = overrideSrc ?? src;
 
   useEffect(() => {
     mounted.current = true;
@@ -59,6 +71,34 @@ export function VideoPlayer({
     if (player.current) player.current.autoLevelCapping = dataSaver ? 0 : -1;
   }, [dataSaver]);
 
+  async function fetchFreshUrl(force = true): Promise<string | null> {
+    const targetId = streamId || eventId;
+    const targetKind = kind || (eventId ? "event" : undefined);
+    if (!targetId || !targetKind) return null;
+    if (isFetchingFresh.current) return null;
+    if (Date.now() - lastFetchTime.current < 2_500) return null;
+    lastFetchTime.current = Date.now();
+    isFetchingFresh.current = true;
+
+    try {
+      const res = await fetch(
+        `/api/stream?kind=${targetKind}&id=${targetId}${force ? "&refresh=1" : ""}`,
+        { cache: "no-store" },
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data.ok && typeof data.streamUrl === "string" && data.streamUrl) {
+        if (mounted.current) setOverrideSrc(data.streamUrl);
+        return data.streamUrl;
+      }
+    } catch {
+      return null;
+    } finally {
+      isFetchingFresh.current = false;
+    }
+    return null;
+  }
+
   function fail() {
     clearTimeout(retryTimer.current);
     player.current?.destroy();
@@ -73,12 +113,19 @@ export function VideoPlayer({
     setStatus("loading");
     setLevels([]);
     setQuality(-1);
+
+    let urlToLoad = activeSrc;
+    const usesProxy = urlToLoad.startsWith("/api/hls/");
+    if ((usesProxy || status === "error") && (streamId || eventId)) {
+      const fresh = await fetchFreshUrl(true);
+      if (fresh) urlToLoad = fresh;
+    }
+
     try {
       const { default: HlsPlayer } = await import("hls.js");
       if (!mounted.current) return;
       if (!HlsPlayer.isSupported()) {
-        // iPhone viejos: el propio navegador entiende HLS y ajusta la calidad.
-        element.src = src;
+        element.src = urlToLoad;
         element.load();
       } else {
         const hls = new HlsPlayer({
@@ -91,16 +138,40 @@ export function VideoPlayer({
         player.current = hls;
         let networkRetries = 0;
         let mediaRecovered = false;
+
         hls.on(HlsPlayer.Events.MANIFEST_PARSED, (_, data) => {
           hls.autoLevelCapping = dataSaver ? 0 : -1;
           setLevels(data.levels.map((level, index) => ({ index, label: levelLabel(level.height, level.bitrate) })));
         });
+
         hls.on(HlsPlayer.Events.FRAG_LOADED, () => {
           networkRetries = 0;
           setReconnecting(false);
         });
-        hls.on(HlsPlayer.Events.ERROR, (_, data) => {
+
+        hls.on(HlsPlayer.Events.ERROR, async (_, data) => {
           if (!data.fatal) return;
+
+          const isTokenOrNetworkExpiry =
+            data.type === HlsPlayer.ErrorTypes.NETWORK_ERROR ||
+            data.response?.code === 401 ||
+            data.response?.code === 403 ||
+            data.response?.code === 404 ||
+            data.details === "manifestLoadError" ||
+            data.details === "levelLoadError";
+
+          if (isTokenOrNetworkExpiry && (streamId || eventId) && mounted.current && networkRetries === 0) {
+            networkRetries = 1;
+            setReconnecting(true);
+            const fresh = await fetchFreshUrl(true);
+            if (fresh && mounted.current) {
+              setReconnecting(false);
+              hls.loadSource(fresh);
+              element.play().catch(() => undefined);
+              return;
+            }
+          }
+
           const canRetry = hls.levels.length > 0 && networkRetries < MAX_NETWORK_RETRIES;
           if (data.type === HlsPlayer.ErrorTypes.NETWORK_ERROR && canRetry) {
             networkRetries += 1;
@@ -113,10 +184,11 @@ export function VideoPlayer({
             fail();
           }
         });
-        hls.loadSource(src);
+
+        hls.loadSource(urlToLoad);
         hls.attachMedia(element);
       }
-      // Si el navegador no deja arrancar solo, quedan los controles para tocar "play".
+
       element.play().catch(() => undefined);
       if (eventId) void recordWatchAction(eventId).catch(() => undefined);
     } catch {
@@ -135,7 +207,20 @@ export function VideoPlayer({
           playsInline
           preload="none"
           onLoadedData={() => setStatus("ready")}
-          onError={() => !player.current && status !== "idle" && fail()}
+          onError={async () => {
+            if (!player.current && status !== "idle" && mounted.current) {
+              if (streamId || eventId) {
+                const fresh = await fetchFreshUrl(true);
+                if (fresh && video.current && mounted.current) {
+                  video.current.src = fresh;
+                  video.current.load();
+                  video.current.play().catch(() => undefined);
+                  return;
+                }
+              }
+              fail();
+            }
+          }}
         />
         {(status === "idle" || status === "error") && (
           <div
@@ -145,19 +230,19 @@ export function VideoPlayer({
             <div className="flex max-w-md flex-col items-center gap-3 px-6 text-center">
               {status === "error" && (
                 <p role="alert" className="rounded bg-ranura/90 px-4 py-2 font-semibold">
-                  {ended ? "Este evento ya terminó y no quedó repetición." : "La señal no carga. Puede ser tu conexión o que la transmisión se cayó."}
+                  {ended ? "Este evento ya terminó y no quedó repetición." : "La señal no carga o el enlace anterior caducó. Pulsa para renovar y volver a conectar."}
                 </p>
               )}
               <Button type="button" onClick={start} className="min-h-13! rounded-full! px-7!">
                 {status === "error" ? <RotateCw size={18} aria-hidden /> : <Play size={17} aria-hidden fill="currentColor" />}
-                {status === "error" ? "Probar otra vez" : ended ? "Ver repetición" : "Ver transmisión"}
+                {status === "error" ? "Renovar y probar" : ended ? "Ver repetición" : "Ver transmisión"}
               </Button>
             </div>
           </div>
         )}
         {(status === "loading" || reconnecting) && (
           <p role="status" className="pointer-events-none absolute left-3 top-3 rounded bg-ranura/90 px-3 py-1.5 text-sm font-semibold">
-            {reconnecting ? "Se cayó la conexión, reconectando…" : "Cargando la señal…"}
+            {reconnecting ? "Renovando señal e intercambiando enlace…" : "Cargando la señal…"}
           </p>
         )}
       </div>
