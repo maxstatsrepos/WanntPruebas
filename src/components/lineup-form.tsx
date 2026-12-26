@@ -139,7 +139,14 @@ export function LineupForm({ sports, today }: Props) {
                       <input type="checkbox" className="size-5 accent-numero" checked={row.isPremium} onChange={(event) => update(row.key, { isPremium: event.target.checked })} />
                       Premium
                     </label>
-                    <StreamTester url={row.streamUrl} />
+                    <StreamTester
+                      url={row.streamUrl}
+                      sourceUrl={
+                        row.streamUrl && !/\.m3u8(?:$|[?#])|\/m3u8(?:$|[/?#])/i.test(row.streamUrl)
+                          ? row.streamUrl
+                          : undefined
+                      }
+                    />
                     <Button type="button" variant="danger" small aria-label={`Quitar evento ${index + 1}`} onClick={() => setRows((current) => current.filter((item) => item.key !== row.key))}>
                       Quitar
                     </Button>
