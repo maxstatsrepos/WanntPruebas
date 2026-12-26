@@ -17,7 +17,7 @@ export default async function AdminEventsPage() {
   await syncEventStatuses();
   const [items, allSports] = await Promise.all([
     db
-      .select({ ...eventListFields, streamUrl: events.streamUrl, endTime: events.endTime })
+      .select({ ...eventListFields, streamUrl: events.streamUrl, sourceUrl: events.sourceUrl, endTime: events.endTime })
       .from(events)
       .innerJoin(sports, eq(sports.id, events.sportId))
       .orderBy(desc(events.startTime))
@@ -43,7 +43,7 @@ export default async function AdminEventsPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={EVENT_STATUS[event.status].tone}>{EVENT_STATUS[event.status].text}</Badge>
                   {event.isPremium && <Badge tone="gold">Premium</Badge>}
-                  {!event.streamUrl && event.status !== "ended" && <Badge tone="bad">Falta el enlace</Badge>}
+                  {!event.streamUrl && !event.sourceUrl && event.status !== "ended" && <Badge tone="bad">Falta el enlace</Badge>}
                 </div>
                 <Link href={`/eventos/${event.id}`} className="mt-2 block font-semibold hover:text-numero">{event.title}</Link>
                 <p className="text-sm text-polvo">{event.sportName}, {formatDateTime(event.startTime)}{event.endTime && ` a ${formatTime(event.endTime)}`}</p>
@@ -52,9 +52,9 @@ export default async function AdminEventsPage() {
                 {event.status !== "live" && <SetStatus id={event.id} status="live" label="Poner en vivo" />}
                 {event.status === "live" && <SetStatus id={event.id} status="ended" label="Finalizar" />}
                 {event.streamUrl && <StreamTester url={event.streamUrl} />}
-                <ConfirmAction action={setStreamAction} trigger={event.streamUrl ? "Cambiar enlace" : "Poner enlace"} title="Enlace de la señal" confirm="Guardar enlace">
+                <ConfirmAction action={setStreamAction} trigger={event.streamUrl || event.sourceUrl ? "Cambiar enlace" : "Poner enlace"} title="Enlace de la señal" confirm="Guardar enlace">
                   <input type="hidden" name="id" value={event.id} />
-                  <Field label="Enlace m3u8 nuevo" name="streamUrl" type="url" placeholder="https://…/master.m3u8" required />
+                  <Field label="Enlace m3u8 o URL de origen" name="streamUrl" type="text" inputMode="url" placeholder="https://…/master.m3u8" required />
                 </ConfirmAction>
                 <ButtonLink href={`/admin/eventos/${event.id}`} variant="secondary" small>Editar</ButtonLink>
                 <ConfirmAction action={deleteEventAction} trigger="Eliminar" title="¿Eliminar este evento?" confirm="Sí, eliminarlo" variant="danger">
