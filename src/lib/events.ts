@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, type SQL } from "drizzle-orm";
-import { db } from "@/db";
+import { db, ensureStreamSchema } from "@/db";
 import { events, sports } from "@/db/schema";
 import type { EventStatus } from "@/types";
 
@@ -25,6 +25,7 @@ export async function syncEventStatuses(force = false) {
   const now = new Date();
   if (!force && now.getTime() - lastSync < SYNC_EVERY_MS) return;
   lastSync = now.getTime();
+  await ensureStreamSchema();
   await db
     .update(events)
     .set({ status: "ended" })
@@ -36,7 +37,7 @@ export async function syncEventStatuses(force = false) {
       and(
         eq(events.status, "upcoming"),
         lte(events.startTime, now),
-        isNotNull(events.streamUrl),
+        or(isNotNull(events.streamUrl), isNotNull(events.sourceUrl)),
         or(isNull(events.endTime), gt(events.endTime, now)),
       ),
     );
@@ -62,12 +63,14 @@ export const isUuid = (value: unknown): value is string =>
 
 export async function getEvent(id: string) {
   if (!isUuid(id)) return null;
+  await ensureStreamSchema();
   const [event] = await db
     .select({
       ...eventListFields,
       sportId: events.sportId,
       description: events.description,
       streamUrl: events.streamUrl,
+      sourceUrl: events.sourceUrl,
       endTime: events.endTime,
     })
     .from(events)
