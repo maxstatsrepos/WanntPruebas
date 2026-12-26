@@ -5,7 +5,7 @@ import { ActionForm, Checkbox, Field, Select, SubmitButton, TextArea } from "@/c
 import { ThumbnailField } from "@/components/image-upload";
 import { StreamField } from "@/components/stream-field";
 import { ButtonLink, Wrap } from "@/components/ui";
-import { db } from "@/db";
+import { db, ensureStreamSchema } from "@/db";
 import { channels } from "@/db/schema";
 import { requireAdmin } from "@/lib/auth";
 import { isUuid, listSports } from "@/lib/events";
@@ -15,6 +15,7 @@ export default async function EditChannelPage({ params }: { params: Promise<{ id
   const { id } = await params;
   const create = id === "nuevo";
   if (!create && !isUuid(id)) notFound();
+  if (!create) await ensureStreamSchema();
   const [channel] = create ? [] : await db.select().from(channels).where(eq(channels.id, id));
   if (!create && !channel) notFound();
   const sports = await listSports();
@@ -30,7 +31,7 @@ export default async function EditChannelPage({ params }: { params: Promise<{ id
             {sports.map((sport) => <option value={sport.id} key={sport.id}>{sport.name}</option>)}
           </Select>
         </div>
-        <StreamField defaultValue={channel?.streamUrl ?? ""} required />
+        <StreamField defaultValue={channel?.streamUrl ?? ""} required sourceDefault={channel?.sourceUrl ?? ""} />
         <ThumbnailField defaultValue={channel?.thumbnail ?? ""} />
         <TextArea name="description" label="Descripción (opcional)" defaultValue={channel?.description ?? ""} maxLength={1000} />
         <div className="flex flex-col gap-x-10 sm:flex-row">
