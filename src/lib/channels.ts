@@ -1,5 +1,5 @@
 import { and, asc, eq } from "drizzle-orm";
-import { db } from "@/db";
+import { db, ensureStreamSchema } from "@/db";
 import { channels, sports } from "@/db/schema";
 import { isUuid } from "@/lib/events";
 
@@ -25,6 +25,7 @@ const listing = {
 };
 
 export async function listChannels() {
+  await ensureStreamSchema();
   const rows = await db.select(listing).from(channels)
     .innerJoin(sports, eq(sports.id, channels.sportId))
     .where(eq(channels.isActive, true)).orderBy(asc(channels.name));
@@ -35,6 +36,7 @@ export type ListedChannel = Awaited<ReturnType<typeof listChannels>>[number];
 
 export async function getChannel(id: string) {
   if (!isUuid(id)) return null;
+  await ensureStreamSchema();
   const [signal] = await db.select({ ...listing, streamUrl: channels.streamUrl, description: channels.description })
     .from(channels).innerJoin(sports, eq(sports.id, channels.sportId))
     .where(and(eq(channels.id, id), eq(channels.isActive, true)));
