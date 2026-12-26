@@ -1,25 +1,29 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { and, eq, isNotNull, or } from "drizzle-orm";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { db, ensureStreamSchema } from "@/db";
 import { channels, events } from "@/db/schema";
+import { getAuthSecret } from "@/lib/auth-secret";
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const FETCH_TIMEOUT_MS = 8_000;
-const MANIFEST_TIMEOUT_MS = 3_000;
+const MANIFEST_TIMEOUT_MS = 3_500;
 const MAX_IFRAME_HOPS = 3;
+const MAX_SCRAPE_ATTEMPTS = 3;
 
 /**
  * Los enlaces obtenidos por web scraping (p. ej. ftlly.com de tvf90.com)
- * caducan rápidamente (a menudo en 5-10 minutos) aunque el token
- * contenga un timestamp mayor. Por eso el tiempo máximo de frescura
- * debe ser corto (2.5 minutos) y el chequeo debe renovarlo antes de vencer.
+ * caducan rápido y están atados a la IP del servidor que los solicitó.
+ * Mantenemos un TTL corto (2.5 min) y servimos la señal a través del proxy
+ * /api/hls para que la IP de salida coincida siempre con el token.
  */
 const MAX_TOKEN_TTL_MS = 150_000; // 2.5 minutos
-const STALE_MS = 120_000; // 2 minutos: si pasó este tiempo, se considera vencido
-const REFRESH_AHEAD_MS = 30_000; // 30 segundos antes de expirar
-const CHECK_THROTTLE_MS = 15_000; // Mínimo 15s entre barridos globales
+const STALE_MS = 120_000; // 2 minutos
+const GRACE_ALIVE_MS = 25_000; // 25s de gracia tras resolver antes de sondear de nuevo
+const REFRESH_AHEAD_MS = 30_000; // 30s antes de expirar
+const CHECK_THROTTLE_MS = 15_000;
 const MAX_PER_RUN = 10;
 
 export type StreamKind = "channel" | "event";
@@ -33,7 +37,7 @@ export type ScrapedStream = {
 };
 
 export type ResolveResult =
-  | { ok: true; url: string; expiresAt: Date }
+  | { ok: true; url: string; expiresAt: Date; manifestBody?: string; finalUrl?: string }
   | { ok: false; error: string };
 
 let lastCheckAt = 0;
@@ -99,7 +103,7 @@ function isPrivateIp(ip: string): boolean {
   return true;
 }
 
-async function assertPublicHttps(raw: string): Promise<URL> {
+export async function assertPublicHttps(raw: string): Promise<URL> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -232,10 +236,8 @@ function extractHeaders(html: string): Record<string, string> {
 }
 
 /**
- * Calcula la expiración del enlace.
- * Los CDNs rotan tokens en pocos minutos; aunque el token diga 5 horas,
- * acotamos el vencimiento a un máximo de 2.5 minutos para garantizar
- * que el sistema intercambie el enlace antes de que la señal caiga.
+ * Calcula la expiración del enlace acotada a 2.5 minutos para renovar
+ * los tokens dinámicos antes de que el CDN los invalide.
  */
 export function parseTokenExpiry(url: string): Date {
   const maxExpiry = new Date(Date.now() + MAX_TOKEN_TTL_MS);
@@ -253,28 +255,50 @@ export function parseTokenExpiry(url: string): Date {
   return maxExpiry;
 }
 
-/**
- * Comprueba de forma ultrarrápida (máx 2.5s) si una URL .m3u8 sigue viva.
- * Si el CDN devolvió 403 o 404, sabemos de inmediato que el token caducó.
- */
-export async function isStreamAlive(url: string, referer?: string): Promise<boolean> {
-  if (!url) return false;
+/** Descarga y valida un manifest HLS en el servidor (con timeouts cortos). */
+export async function fetchManifestText(
+  url: string,
+  referer?: string,
+): Promise<{ ok: true; body: string; finalUrl: string } | { ok: false; status: number; error: string }> {
+  const target = await assertPublicHttps(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(target.toString(), {
       method: "GET",
       signal: controller.signal,
+      redirect: "follow",
       headers: {
         "User-Agent": USER_AGENT,
         Accept: "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
         ...(referer ? { Referer: referer } : {}),
       },
     });
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: `El servidor respondió ${response.status}.` };
+    }
+    const body = await response.text();
+    if (!body.includes("#EXTM3U")) {
+      return { ok: false, status: response.status, error: "La respuesta no es una lista HLS válida." };
+    }
+    return { ok: true, body, finalUrl: response.url || target.toString() };
+  } catch (error) {
+    const message =
+      error instanceof Error && error.name === "AbortError"
+        ? "El servidor de video tardó demasiado."
+        : "No se pudo conectar con el servidor de video.";
+    return { ok: false, status: 0, error: message };
+  } finally {
     clearTimeout(timer);
-    return response.status === 200;
+  }
+}
+
+export async function isStreamAlive(url: string, referer?: string): Promise<boolean> {
+  if (!url) return false;
+  try {
+    const res = await fetchManifestText(url, referer);
+    return res.ok;
   } catch {
-    clearTimeout(timer);
     return false;
   }
 }
@@ -330,6 +354,40 @@ export async function scrapeStream(sourceUrl: string): Promise<ScrapedStream> {
   throw new Error("No se encontró ninguna señal .m3u8 en la página de origen.");
 }
 
+/**
+ * Raspa la página de origen y comprueba que el nodo devuelto realmente responda 200 #EXTM3U.
+ * Si el balanceador asignó un nodo caído (como 12.ftlly.com) o bloqueado, reintenta
+ * automáticamente hasta encontrar un nodo vivo.
+ */
+export async function scrapeValidStream(
+  sourceUrl: string,
+): Promise<{ scraped: ScrapedStream; manifestBody?: string; finalUrl?: string }> {
+  let lastError = "La señal no respondió.";
+
+  for (let attempt = 0; attempt < MAX_SCRAPE_ATTEMPTS; attempt++) {
+    const scraped = await scrapeStream(sourceUrl);
+    if (process.env.STREAM_SCRAPER_VALIDATE === "false") {
+      return { scraped };
+    }
+    const referer = scraped.headers.referer ?? `${scraped.pageOrigin}/`;
+    const first = await fetchManifestText(scraped.url, referer);
+    if (first.ok) {
+      return { scraped, manifestBody: first.body, finalUrl: first.finalUrl };
+    }
+    if (first.status !== 404 && first.status !== 410 && referer) {
+      const retry = await fetchManifestText(scraped.url);
+      if (retry.ok) {
+        return { scraped, manifestBody: retry.body, finalUrl: retry.finalUrl };
+      }
+      lastError = retry.error;
+    } else {
+      lastError = first.error;
+    }
+  }
+
+  throw new Error(lastError || "Ningún nodo del proveedor respondió a tiempo.");
+}
+
 async function loadSource(kind: StreamKind, id: string) {
   await ensureStreamSchema();
   const table = kind === "channel" ? channels : events;
@@ -346,8 +404,8 @@ async function loadSource(kind: StreamKind, id: string) {
 }
 
 /**
- * Resuelve una fuente y actualiza la URL en la base de datos.
- * Deduplica llamadas simultáneas sobre el mismo canal/evento para evitar sobrecargar el origen.
+ * Resuelve una fuente comprobando que el nodo esté vivo y guarda el resultado.
+ * Deduplica llamadas simultáneas sobre el mismo canal/evento.
  */
 export async function resolveSource(kind: StreamKind, id: string): Promise<ResolveResult> {
   const cacheKey = `${kind}:${id}`;
@@ -361,15 +419,20 @@ export async function resolveSource(kind: StreamKind, id: string): Promise<Resol
       const table = kind === "channel" ? channels : events;
       const now = new Date();
       try {
-        const scraped = await scrapeStream(row.sourceUrl);
-        // Guardamos de inmediato la señal recién extraída de la fuente.
+        const { scraped, manifestBody, finalUrl } = await scrapeValidStream(row.sourceUrl);
         await db.update(table).set({
           streamUrl: scraped.url,
           lastResolvedAt: now,
           resolvedExpiresAt: scraped.expiresAt,
           resolveError: null,
         }).where(eq(table.id, id));
-        return { ok: true, url: scraped.url, expiresAt: scraped.expiresAt };
+        return {
+          ok: true,
+          url: scraped.url,
+          expiresAt: scraped.expiresAt,
+          manifestBody,
+          finalUrl,
+        };
       } catch (error) {
         const message = error instanceof Error ? error.message : "No se pudo resolver la fuente.";
         await db.update(table).set({ resolveError: message }).where(eq(table.id, id)).catch(() => undefined);
@@ -394,16 +457,13 @@ function isDue(row: {
 }): boolean {
   const now = Date.now();
   if (!row.streamUrl || !row.lastResolvedAt) return true;
-  // Si falta menos de 30 segundos para expirar:
   if (row.resolvedExpiresAt && row.resolvedExpiresAt.getTime() < now + REFRESH_AHEAD_MS) return true;
-  // Si pasaron más de STALE_MS (2 minutos) desde la última resolución:
   return now - row.lastResolvedAt.getTime() > STALE_MS;
 }
 
 /**
- * Garantiza al instante la señal de un canal o evento.
- * Si el enlace expiró por tiempo O si el servidor CDN devuelve 403/404,
- * vuelve a raspar inmediatamente la URL de origen para intercambiarla por la vigente.
+ * Garantiza al instante una señal viva para un canal o evento.
+ * Si force=true o venció, raspa de inmediato un nodo que responda 200 #EXTM3U.
  */
 export async function ensureFreshSource(
   kind: StreamKind,
@@ -414,15 +474,13 @@ export async function ensureFreshSource(
     const row = await loadSource(kind, id);
     if (!row?.sourceUrl) return row?.streamUrl ?? null;
 
-    let shouldResolve = options.force || isDue(row);
+    let shouldResolve = Boolean(options.force) || isDue(row);
+    const recentlyResolved =
+      row.lastResolvedAt !== null && Date.now() - row.lastResolvedAt.getTime() < GRACE_ALIVE_MS;
 
-    // Si según el tiempo aún no le tocaba pero tiene un streamUrl,
-    // comprobamos con una petición rápida si sigue respondiendo 200:
-    if (!shouldResolve && row.streamUrl) {
+    if (!shouldResolve && row.streamUrl && !recentlyResolved) {
       const alive = await isStreamAlive(row.streamUrl);
-      if (!alive) {
-        shouldResolve = true;
-      }
+      if (!alive) shouldResolve = true;
     }
 
     if (shouldResolve) {
@@ -467,4 +525,131 @@ export async function refreshDueSources(): Promise<void> {
     checking = null;
   });
   return checking;
+}
+
+// ─── Firma HMAC y reescritura de listas HLS para el proxy ────────────────────
+
+const PROXY_TTL_SEC = 10 * 60; // 10 minutos por segmento/sublista firmada
+
+function hmacTag(secret: string, payload: string): string {
+  return createHmac("sha256", secret).update(payload).digest("base64url");
+}
+
+export async function signProxyTarget(params: {
+  userId: string;
+  kind: StreamKind;
+  id: string;
+  targetUrl: string;
+  referer?: string;
+}): Promise<{ u: string; r: string; exp: number; sig: string }> {
+  const secret = await getAuthSecret();
+  const exp = Math.floor(Date.now() / 1000) + PROXY_TTL_SEC;
+  const r = params.referer ?? "";
+  const payload = `${params.userId}|${params.kind}|${params.id}|${params.targetUrl}|${r}|${exp}`;
+  return {
+    u: params.targetUrl,
+    r,
+    exp,
+    sig: hmacTag(secret, payload),
+  };
+}
+
+export async function verifyProxyTarget(params: {
+  userId: string;
+  kind: StreamKind;
+  id: string;
+  targetUrl: string;
+  referer: string;
+  exp: number;
+  sig: string;
+}): Promise<boolean> {
+  if (!Number.isFinite(params.exp) || params.exp < Math.floor(Date.now() / 1000)) return false;
+  const secret = await getAuthSecret();
+  const payload = `${params.userId}|${params.kind}|${params.id}|${params.targetUrl}|${params.referer}|${params.exp}`;
+  const expected = hmacTag(secret, payload);
+  const a = Buffer.from(expected);
+  const b = Buffer.from(params.sig);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** Reescribe una URL absoluta o relativa a nuestro proxy HLS manteniendo firma por usuario. */
+async function proxiedUri(
+  part: "sub" | "seg",
+  rawUri: string,
+  baseUrl: string,
+  ctx: { userId: string; kind: StreamKind; id: string; referer?: string; baseRoute?: string },
+): Promise<string> {
+  const resolved = safeAbsoluteUrl(rawUri, baseUrl);
+  if (!resolved) return rawUri;
+  const signed = await signProxyTarget({
+    userId: ctx.userId,
+    kind: ctx.kind,
+    id: ctx.id,
+    targetUrl: resolved,
+    referer: ctx.referer,
+  });
+  const basePath = ctx.baseRoute ?? `/api/hls/${ctx.kind}/${ctx.id}`;
+  const qs = new URLSearchParams({
+    u: signed.u,
+    exp: String(signed.exp),
+    sig: signed.sig,
+  });
+  if (signed.r) qs.set("r", signed.r);
+  return `${basePath}/${part}?${qs.toString()}`;
+}
+
+/**
+ * Reescribe una lista .m3u8 (maestra o de segmentos) para que todo el tráfico
+ * (sublistas, llaves AES, init maps y segmentos .ts) salga por la misma IP del
+ * servidor que obtuvo el token.
+ */
+export async function rewritePlaylist(
+  manifestBody: string,
+  playlistUrl: string,
+  ctx: { userId: string; kind: StreamKind; id: string; referer?: string; baseRoute?: string },
+): Promise<string> {
+  const lines = manifestBody.split(/\r?\n/);
+  const output: string[] = [];
+  let nextIsSubPlaylist = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      output.push(line);
+      continue;
+    }
+
+    if (trimmed.startsWith("#")) {
+      if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
+        nextIsSubPlaylist = true;
+        output.push(line);
+        continue;
+      }
+      if (
+        trimmed.startsWith("#EXT-X-KEY:") ||
+        trimmed.startsWith("#EXT-X-MAP:") ||
+        trimmed.startsWith("#EXT-X-MEDIA:") ||
+        trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF:")
+      ) {
+        const uriMatch = /URI="([^"]+)"/.exec(line);
+        if (uriMatch) {
+          const part: "sub" | "seg" =
+            trimmed.startsWith("#EXT-X-MEDIA:") || trimmed.startsWith("#EXT-X-I-FRAME-STREAM-INF:")
+              ? "sub"
+              : "seg";
+          const rewritten = await proxiedUri(part, uriMatch[1], playlistUrl, ctx);
+          output.push(line.replace(uriMatch[0], `URI="${rewritten}"`));
+          continue;
+        }
+      }
+      output.push(line);
+      continue;
+    }
+
+    const isSub = nextIsSubPlaylist || isDirectHlsUrl(trimmed);
+    nextIsSubPlaylist = false;
+    output.push(await proxiedUri(isSub ? "sub" : "seg", trimmed, playlistUrl, ctx));
+  }
+
+  return output.join("\n");
 }
