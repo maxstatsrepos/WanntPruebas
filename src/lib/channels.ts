@@ -37,7 +37,12 @@ export type ListedChannel = Awaited<ReturnType<typeof listChannels>>[number];
 export async function getChannel(id: string) {
   if (!isUuid(id)) return null;
   await ensureStreamSchema();
-  const [signal] = await db.select({ ...listing, streamUrl: channels.streamUrl, description: channels.description })
+  const [signal] = await db.select({
+    ...listing,
+    streamUrl: channels.streamUrl,
+    sourceUrl: channels.sourceUrl,
+    description: channels.description,
+  })
     .from(channels).innerJoin(sports, eq(sports.id, channels.sportId))
     .where(and(eq(channels.id, id), eq(channels.isActive, true)));
   return signal ? withCover(signal) : null;
