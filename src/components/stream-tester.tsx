@@ -9,22 +9,48 @@ type Result = { tone: "gold" | "ok" | "bad"; text: string };
 
 const TIMEOUT_MS = 20_000;
 
-/** Prueba el enlace desde el navegador, en las mismas condiciones que tendrá el público. */
-export function StreamTester({ url }: { url: string }) {
+/** Prueba el enlace o la fuente automática desde el navegador, igual que lo verá el público. */
+export function StreamTester({
+  url,
+  sourceUrl,
+  kind,
+  streamId,
+}: {
+  url: string;
+  sourceUrl?: string;
+  kind?: "channel" | "event";
+  streamId?: string;
+}) {
   const [open, setOpen] = useState(false);
+  const canTest = Boolean(url.trim() || sourceUrl?.trim());
+  const probeUrl =
+    kind && streamId && sourceUrl
+      ? `/api/hls/${kind}/${streamId}/index.m3u8`
+      : sourceUrl?.trim()
+        ? `/api/hls/probe/index.m3u8?source=${encodeURIComponent(sourceUrl.trim())}`
+        : url.trim();
+
   return (
     <>
-      <Button type="button" variant="secondary" small disabled={!url} onClick={() => setOpen(true)}>Probar señal</Button>
+      <Button type="button" variant="secondary" small disabled={!canTest} onClick={() => setOpen(true)}>Probar señal</Button>
       <Modal open={open} onClose={() => setOpen(false)} title="Probar señal">
-        <Probe url={url} />
+        <Probe url={probeUrl} refreshKind={sourceUrl ? kind : undefined} refreshId={sourceUrl ? streamId : undefined} />
       </Modal>
     </>
   );
 }
 
-function Probe({ url }: { url: string }) {
+function Probe({
+  url,
+  refreshKind,
+  refreshId,
+}: {
+  url: string;
+  refreshKind?: "channel" | "event";
+  refreshId?: string;
+}) {
   const video = useRef<HTMLVideoElement>(null);
-  const insecure = !/^https:\/\//i.test(url);
+  const insecure = !url.startsWith("/") && !/^https:\/\//i.test(url);
   const [result, setResult] = useState<Result>(
     insecure
       ? { tone: "bad", text: "El enlace empieza con http://. Los navegadores lo bloquean en una web segura: pide a tu proveedor la versión https://." }
@@ -46,8 +72,13 @@ function Probe({ url }: { url: string }) {
       TIMEOUT_MS,
     );
 
-    void import("hls.js")
-      .then(({ default: HlsPlayer }) => {
+    const prepare =
+      refreshKind && refreshId
+        ? fetch(`/api/stream?kind=${refreshKind}&id=${refreshId}&refresh=1`, { cache: "no-store" }).catch(() => null)
+        : Promise.resolve();
+
+    void Promise.all([prepare, import("hls.js")])
+      .then(([, { default: HlsPlayer }]) => {
         if (!active) return;
         if (!HlsPlayer.isSupported()) {
           element.src = url;
@@ -94,7 +125,7 @@ function Probe({ url }: { url: string }) {
       clearTimeout(timer);
       hls?.destroy();
     };
-  }, [url, insecure]);
+  }, [url, insecure, refreshKind, refreshId]);
 
   return (
     <>
