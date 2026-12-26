@@ -12,18 +12,18 @@ import { VideoPlayer } from "@/components/video-player";
 import { requireUser } from "@/lib/auth";
 import { getChannel, listChannels } from "@/lib/channels";
 import { isDataSaver } from "@/lib/data-saver";
-import { ensureFreshSource, refreshDueSources } from "@/lib/stream-resolver";
 
 export const metadata: Metadata = { title: "Ver canal", robots: { index: false } };
 
 export default async function ChannelPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const user = await requireUser(`/canales/${id}`);
-  await Promise.all([ensureFreshSource("channel", id), refreshDueSources()]);
   const [channel, guide, dataSaver] = await Promise.all([getChannel(id), listChannels(), isDataSaver()]);
   if (!channel) notFound();
   const other = guide.filter((item) => item.id !== id);
   const locked = channel.isPremium && !user.canWatchPremium;
+  const playbackUrl = channel.sourceUrl ? `/api/hls/channel/${channel.id}/index.m3u8` : channel.streamUrl;
+
   return (
     <Wrap className="max-w-6xl!">
       <Link href="/canales" className="mb-5 inline-flex items-center gap-2 text-sm font-semibold text-polvo hover:text-white"><ArrowLeft size={16} aria-hidden /> Todos los canales</Link>
@@ -38,9 +38,17 @@ export default async function ChannelPage({ params }: { params: Promise<{ id: st
           <p className="max-w-prose">Este canal está incluido en todos los planes Premium.</p>
           <ButtonLink href="/suscripcion">Ver los planes</ButtonLink>
         </div>
-      ) : channel.streamUrl ? (
-        <VideoPlayer key={channel.streamUrl} title={channel.name} dataSaver={dataSaver} ended={false} src={channel.streamUrl}
-          poster={dataSaver ? null : thumbSource(channel.thumbnail, channel.sportSlug)} />
+      ) : playbackUrl ? (
+        <VideoPlayer
+          key={channel.id}
+          kind="channel"
+          streamId={channel.id}
+          title={channel.name}
+          dataSaver={dataSaver}
+          ended={false}
+          src={playbackUrl}
+          poster={dataSaver ? null : thumbSource(channel.thumbnail, channel.sportSlug)}
+        />
       ) : (
         <div className="flex min-h-64 flex-col items-center justify-center gap-3 rounded-2xl bg-ranura px-6 py-10 text-center sm:aspect-video">
           <h2 className="text-2xl">Actualizando la señal…</h2>
