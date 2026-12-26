@@ -21,6 +21,19 @@ const bytea = customType<{ data: Buffer; driverData: Buffer }>({
 
 const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 
+/**
+ * Misma definición y tipos para canales y eventos, junto con la migración
+ * 0003_fuentes-auto.sql. Una fábrica crea builders independientes por tabla.
+ * Todos son nullable: una fuente puede guardarse antes de la primera resolución.
+ */
+const streamSourceColumns = () => ({
+  streamUrl: text("stream_url"),
+  sourceUrl: text("source_url"),
+  lastResolvedAt: timestamp("last_resolved_at", { withTimezone: true }),
+  resolvedExpiresAt: timestamp("resolved_expires_at", { withTimezone: true }),
+  resolveError: text("resolve_error"),
+});
+
 export const roleEnum = pgEnum("role", ["user", "premium", "admin"]);
 export const subscriptionStatusEnum = pgEnum("subscription_status", [
   "pending",
@@ -131,7 +144,7 @@ export const events = pgTable(
     sportId: uuid("sport_id")
       .notNull()
       .references(() => sports.id),
-    streamUrl: text("stream_url"),
+    ...streamSourceColumns(),
     thumbnail: text("thumbnail"),
     startTime: timestamp("start_time", { withTimezone: true }).notNull(),
     // Opcional: al llegar esta hora el evento pasa solo a "ended".
@@ -152,7 +165,7 @@ export const channels = pgTable("channels", {
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
   sportId: uuid("sport_id").notNull().references(() => sports.id),
-  streamUrl: text("stream_url").notNull(),
+  ...streamSourceColumns(),
   thumbnail: text("thumbnail"),
   isPremium: boolean("is_premium").notNull().default(false),
   isActive: boolean("is_active").notNull().default(true),
